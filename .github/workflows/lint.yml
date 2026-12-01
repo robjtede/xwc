@@ -30,7 +30,7 @@ jobs:
           components: clippy
 
       - name: Install just
-        uses: taiki-e/install-action@v2.90.3
+        uses: taiki-e/install-action@v2.90.8
         with:
           tool: just
 
@@ -51,7 +51,7 @@ jobs:
           components: rust-docs
 
       - name: Install just
-        uses: taiki-e/install-action@v2.90.3
+        uses: taiki-e/install-action@v2.90.8
         with:
           tool: just
 
