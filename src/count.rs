@@ -4,6 +4,7 @@ use std::{
 };
 
 use arrayvec::ArrayVec;
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
 use memchr::memchr_iter;
 
 const BUFFER_SIZE: usize = 64 * 1024;
@@ -107,7 +108,71 @@ pub fn count_reader(mut reader: impl Read, options: CountOptions) -> io::Result<
 }
 
 fn bytecount_newlines(buffer: &[u8]) -> usize {
-    memchr_iter(b'\n', buffer).count()
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: This branch compiles only when NEON is enabled for the target.
+        unsafe { bytecount_newlines_neon(buffer) }
+    }
+
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        memchr_iter(b'\n', buffer).count()
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+fn bytecount_newlines_neon(buffer: &[u8]) -> usize {
+    use std::arch::aarch64::{vaddlvq_u8, vceqq_u8, vdupq_n_u8, vld1q_u8, vsubq_u8};
+
+    let (vecs, rem_bytes) = buffer.as_chunks::<16>();
+    let (quads, rem_vecs) = vecs.as_chunks::<4>();
+    let nl = vdupq_n_u8(b'\n');
+    let mut total = 0usize;
+
+    // Accumulate up to 255 vector comparisons per lane before widening to avoid u8 overflow.
+    for block in quads.chunks(255) {
+        let mut acc0 = vdupq_n_u8(0);
+        let mut acc1 = vdupq_n_u8(0);
+        let mut acc2 = vdupq_n_u8(0);
+        let mut acc3 = vdupq_n_u8(0);
+
+        for [c0, c1, c2, c3] in block {
+            // SAFETY: Each chunk is a 16-byte array, so its pointer is valid for a 16-byte load.
+            let v0 = unsafe { vld1q_u8(c0.as_ptr()) };
+            // SAFETY: Each chunk is a 16-byte array, so its pointer is valid for a 16-byte load.
+            let v1 = unsafe { vld1q_u8(c1.as_ptr()) };
+            // SAFETY: Each chunk is a 16-byte array, so its pointer is valid for a 16-byte load.
+            let v2 = unsafe { vld1q_u8(c2.as_ptr()) };
+            // SAFETY: Each chunk is a 16-byte array, so its pointer is valid for a 16-byte load.
+            let v3 = unsafe { vld1q_u8(c3.as_ptr()) };
+
+            acc0 = vsubq_u8(acc0, vceqq_u8(v0, nl));
+            acc1 = vsubq_u8(acc1, vceqq_u8(v1, nl));
+            acc2 = vsubq_u8(acc2, vceqq_u8(v2, nl));
+            acc3 = vsubq_u8(acc3, vceqq_u8(v3, nl));
+        }
+
+        total += usize::from(vaddlvq_u8(acc0))
+            + usize::from(vaddlvq_u8(acc1))
+            + usize::from(vaddlvq_u8(acc2))
+            + usize::from(vaddlvq_u8(acc3));
+    }
+
+    if !rem_vecs.is_empty() {
+        let mut acc = vdupq_n_u8(0);
+
+        for chunk in rem_vecs {
+            // SAFETY: `chunk` is a 16-byte array, so its pointer is valid for a 16-byte load.
+            let v = unsafe { vld1q_u8(chunk.as_ptr()) };
+
+            acc = vsubq_u8(acc, vceqq_u8(v, nl));
+        }
+
+        total += usize::from(vaddlvq_u8(acc));
+    }
+
+    total + rem_bytes.iter().filter(|&&byte| byte == b'\n').count()
 }
 
 fn count_chars(buffer: &[u8], state: &mut CharState) -> usize {
@@ -540,5 +605,13 @@ mod tests {
 
         assert_eq!(max_line_length, 1);
         assert_eq!(state.current_line_length, 3);
+    }
+
+    #[test]
+    fn counts_newlines_across_simd_blocks_and_remainders() {
+        let mut input = vec![b'\n'; 64 * 300 + 37];
+        input.extend_from_slice(b"abc\ndef");
+
+        assert_eq!(bytecount_newlines(&input), 64 * 300 + 38);
     }
 }
