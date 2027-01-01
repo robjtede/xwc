@@ -4,6 +4,7 @@ use std::{
 };
 
 use arrayvec::ArrayVec;
+use fearless_simd::{Level, Simd, dispatch, prelude::*};
 use memchr::memchr_iter;
 
 const BUFFER_SIZE: usize = 64 * 1024;
@@ -350,60 +351,45 @@ fn update_max_line_length(input: &str, state: &mut LineLengthState, max_line_len
 }
 
 fn count_words_ascii(buffer: &[u8], in_word: &mut bool) -> usize {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        // SAFETY: This branch compiles only when NEON is enabled for the target.
-        unsafe { count_words_ascii_neon(buffer, in_word) }
-    }
+    let level = Level::new();
 
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-    {
-        count_words_ascii_scalar(buffer, in_word)
-    }
+    dispatch!(level, simd => count_words_ascii_simd(simd, buffer, in_word))
 }
 
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-#[target_feature(enable = "neon")]
-fn count_words_ascii_neon(buffer: &[u8], in_word: &mut bool) -> usize {
-    use std::arch::aarch64::{
-        vaddlvq_u8, vbicq_u8, vceqq_u8, vcleq_u8, vdupq_n_u8, vextq_u8, vgetq_lane_u8, vld1q_u8,
-        vorrq_u8, vsubq_u8,
+#[inline(always)]
+fn count_words_ascii_simd<S: Simd>(simd: S, buffer: &[u8], in_word: &mut bool) -> usize {
+    let lanes = S::u8s::LEN;
+    let lane_mask = if lanes == 64 {
+        u64::MAX
+    } else {
+        (1u64 << lanes) - 1
     };
 
-    let (chunks, remainder) = buffer.as_chunks::<16>();
+    let space = S::u8s::splat(simd, b' ');
+    let nine = S::u8s::splat(simd, 0x09);
+    let four = S::u8s::splat(simd, 4);
+
     let mut words = 0usize;
+    let mut prev_ws = u64::from(!*in_word);
+    let mut chunks = buffer.chunks_exact(lanes);
 
-    let space = vdupq_n_u8(b' ');
-    let nine = vdupq_n_u8(0x09);
-    let four = vdupq_n_u8(4);
+    for chunk in &mut chunks {
+        let bytes = S::u8s::from_slice(simd, chunk);
 
-    // Track whether the previous byte was whitespace (0xFF) or a word byte (0x00).
-    let mut prev_ws = vdupq_n_u8(if *in_word { 0x00 } else { 0xFF });
+        // Match `char::is_whitespace` for ASCII bytes: space (0x20) and 0x09..=0x0D.
+        let ws = bytes.simd_eq(space) | (bytes - nine).simd_le(four);
+        let ws_mask = ws.to_bitmask();
 
-    for block in chunks.chunks(255) {
-        let mut acc = vdupq_n_u8(0);
+        let prev_ws_mask = (ws_mask << 1) | prev_ws;
+        let starts = !ws_mask & prev_ws_mask & lane_mask;
 
-        for chunk in block {
-            // SAFETY: `chunk` is a 16-byte array, so its pointer is valid for a 16-byte load.
-            let bytes = unsafe { vld1q_u8(chunk.as_ptr()) };
-
-            let is_space = vceqq_u8(bytes, space);
-            let is_ctrl_ws = vcleq_u8(vsubq_u8(bytes, nine), four);
-            let ws = vorrq_u8(is_space, is_ctrl_ws);
-
-            let shifted_ws = vextq_u8::<15>(prev_ws, ws);
-            let starts = vbicq_u8(shifted_ws, ws);
-
-            acc = vsubq_u8(acc, starts);
-            prev_ws = ws;
-        }
-
-        words += usize::from(vaddlvq_u8(acc));
+        words += starts.count_ones() as usize;
+        prev_ws = (ws_mask >> (lanes - 1)) & 1;
     }
 
-    *in_word = vgetq_lane_u8::<15>(prev_ws) == 0;
+    *in_word = prev_ws == 0;
 
-    words + count_words_ascii_scalar(remainder, in_word)
+    words + count_words_ascii_scalar(chunks.remainder(), in_word)
 }
 
 fn count_words_ascii_scalar(buffer: &[u8], in_word: &mut bool) -> usize {
