@@ -431,7 +431,7 @@ fn count_path_with_jobs(
 
 #[cfg(unix)]
 fn count_file_lines_parallel(file: &File, len: u64, workers: usize) -> io::Result<Counts> {
-    use std::{os::unix::fs::FileExt, thread};
+    use std::{os::unix::fs::FileExt as _, thread};
 
     let chunk_size = len.div_ceil(workers as u64);
 
