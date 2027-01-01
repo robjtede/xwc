@@ -4,6 +4,7 @@ use std::{
 };
 
 use arrayvec::ArrayVec;
+use fearless_simd::{Level, Simd, dispatch, prelude::*};
 use memchr::memchr_iter;
 
 const BUFFER_SIZE: usize = 64 * 1024;
@@ -169,6 +170,10 @@ fn count_chars(buffer: &[u8], state: &mut CharState) -> usize {
 }
 
 fn count_words(buffer: &[u8], state: &mut WordState) -> usize {
+    if state.pending_utf8.is_empty() && buffer.is_ascii() {
+        return count_words_ascii(buffer, &mut state.in_word);
+    }
+
     let mut words = 0;
     let offset = if state.pending_utf8.is_empty() {
         0
@@ -343,6 +348,66 @@ fn update_max_line_length(input: &str, state: &mut LineLengthState, max_line_len
             state.current_line_length += 1;
         }
     }
+}
+
+fn count_words_ascii(buffer: &[u8], in_word: &mut bool) -> usize {
+    let level = Level::new();
+
+    dispatch!(level, simd => count_words_ascii_simd(simd, buffer, in_word))
+}
+
+#[inline(always)]
+fn count_words_ascii_simd<S: Simd>(simd: S, buffer: &[u8], in_word: &mut bool) -> usize {
+    let lanes = S::u8s::LEN;
+    let lane_mask = if lanes == 64 {
+        u64::MAX
+    } else {
+        (1u64 << lanes) - 1
+    };
+
+    let space = S::u8s::splat(simd, b' ');
+    let nine = S::u8s::splat(simd, 0x09);
+    let four = S::u8s::splat(simd, 4);
+
+    let mut words = 0usize;
+    let mut prev_ws = u64::from(!*in_word);
+    let mut chunks = buffer.chunks_exact(lanes);
+
+    for chunk in &mut chunks {
+        let bytes = S::u8s::from_slice(simd, chunk);
+
+        // Match `char::is_whitespace` for ASCII bytes: space (0x20) and 0x09..=0x0D.
+        let ws = bytes.simd_eq(space) | (bytes - nine).simd_le(four);
+        let ws_mask = ws.to_bitmask();
+
+        let prev_ws_mask = (ws_mask << 1) | prev_ws;
+        let starts = !ws_mask & prev_ws_mask & lane_mask;
+
+        words += starts.count_ones() as usize;
+        prev_ws = (ws_mask >> (lanes - 1)) & 1;
+    }
+
+    *in_word = prev_ws == 0;
+
+    words + count_words_ascii_scalar(chunks.remainder(), in_word)
+}
+
+fn count_words_ascii_scalar(buffer: &[u8], in_word: &mut bool) -> usize {
+    let mut words = 0usize;
+    let mut inside = *in_word;
+
+    for &byte in buffer {
+        // Match `char::is_whitespace` for ASCII bytes: space (0x20) and 0x09..=0x0D.
+        let is_ws = (byte == b' ') | (byte.wrapping_sub(0x09) <= 4);
+        let not_ws = !is_ws;
+
+        words += usize::from(not_ws & !inside);
+        inside = not_ws;
+    }
+
+    *in_word = inside;
+
+    words
 }
 
 fn count_words_in_str(input: &str, in_word: &mut bool) -> usize {
@@ -540,5 +605,25 @@ mod tests {
 
         assert_eq!(max_line_length, 1);
         assert_eq!(state.current_line_length, 3);
+    }
+
+    #[test]
+    fn counts_ascii_words_with_all_ascii_whitespace_and_large_blocks() {
+        let pattern = b"a\tb\nc\x0bd\x0ce\rf g ";
+        let input = pattern.repeat(400);
+        let mut state = WordState::default();
+
+        assert_eq!(count_words(&input, &mut state), 7 * 400);
+        assert!(!state.in_word);
+    }
+
+    #[test]
+    fn counts_ascii_words_across_simd_and_remainder_boundaries() {
+        let input = b"alpha beta gamma delta epsilon zeta";
+        let mut state = WordState::default();
+
+        assert_eq!(count_words(&input[..17], &mut state), 3);
+        assert_eq!(count_words(&input[17..], &mut state), 3);
+        assert!(state.in_word);
     }
 }
