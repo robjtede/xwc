@@ -4,7 +4,7 @@ use std::{
 };
 
 use arrayvec::ArrayVec;
-use fearless_simd::{Level, Simd, dispatch, prelude::*};
+use fearless_simd::{Level, Select as _, Simd, SimdBase as _, dispatch};
 
 const BUFFER_SIZE: usize = 64 * 1024;
 const MAX_UTF8_LEN: usize = 4;
@@ -107,9 +107,7 @@ pub fn count_reader(mut reader: impl Read, options: CountOptions) -> io::Result<
 }
 
 fn bytecount_newlines(buffer: &[u8]) -> usize {
-    let level = Level::new();
-
-    dispatch!(level, simd => bytecount_newlines_simd(simd, buffer))
+    dispatch!(Level::new(), simd => bytecount_newlines_simd(simd, buffer))
 }
 
 #[inline(always)]
