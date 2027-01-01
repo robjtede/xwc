@@ -9,9 +9,11 @@ use std::{
 use clap::{Parser, ValueEnum};
 use glob::glob;
 use rayon::prelude::*;
+#[cfg(unix)]
+use xwc::single_file_worker_count;
 use xwc::{
     Config, CountOptions, Counts, OutputRow, SortBy, SortOrder, column_widths, count_reader,
-    render_rows, single_file_worker_count, worker_count,
+    render_rows, worker_count,
 };
 
 const BUFFER_SIZE: usize = 64 * 1024;
