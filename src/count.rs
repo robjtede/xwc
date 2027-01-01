@@ -111,6 +111,10 @@ fn bytecount_newlines(buffer: &[u8]) -> usize {
 }
 
 fn count_chars(buffer: &[u8], state: &mut CharState) -> usize {
+    if state.pending_utf8.is_empty() && buffer.is_ascii() {
+        return buffer.len();
+    }
+
     let mut chars = 0;
     let offset = if state.pending_utf8.is_empty() {
         0
@@ -540,5 +544,15 @@ mod tests {
 
         assert_eq!(max_line_length, 1);
         assert_eq!(state.current_line_length, 3);
+    }
+
+    #[test]
+    fn counts_ascii_chars_via_fast_path_and_preserves_pending_utf8() {
+        let mut state = CharState::default();
+
+        assert_eq!(count_chars(b"hello world\n", &mut state), 12);
+        assert_eq!(count_chars(&[0xe2, 0x82], &mut state), 0);
+        assert_eq!(count_chars(&[0xac, b'a', b'b'], &mut state), 3);
+        assert_eq!(count_chars(b"xyz", &mut state), 3);
     }
 }
