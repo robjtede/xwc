@@ -4,8 +4,7 @@ use std::{
 };
 
 use arrayvec::ArrayVec;
-#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-use memchr::memchr_iter;
+use fearless_simd::{Level, Simd, dispatch, prelude::*};
 
 const BUFFER_SIZE: usize = 64 * 1024;
 const MAX_UTF8_LEN: usize = 4;
@@ -108,71 +107,68 @@ pub fn count_reader(mut reader: impl Read, options: CountOptions) -> io::Result<
 }
 
 fn bytecount_newlines(buffer: &[u8]) -> usize {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        // SAFETY: This branch compiles only when NEON is enabled for the target.
-        unsafe { bytecount_newlines_neon(buffer) }
-    }
+    let level = Level::new();
 
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-    {
-        memchr_iter(b'\n', buffer).count()
-    }
+    dispatch!(level, simd => bytecount_newlines_simd(simd, buffer))
 }
 
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-#[target_feature(enable = "neon")]
-fn bytecount_newlines_neon(buffer: &[u8]) -> usize {
-    use std::arch::aarch64::{vaddlvq_u8, vceqq_u8, vdupq_n_u8, vld1q_u8, vsubq_u8};
+#[inline(always)]
+fn bytecount_newlines_simd<S: Simd>(simd: S, buffer: &[u8]) -> usize {
+    let lanes = S::u8s::LEN;
+    let quad_lanes = lanes * 4;
+    let nl = S::u8s::splat(simd, b'\n');
+    let zeros = S::u8s::splat(simd, 0);
+    let ones = S::u8s::splat(simd, 1);
 
-    let (vecs, rem_bytes) = buffer.as_chunks::<16>();
-    let (quads, rem_vecs) = vecs.as_chunks::<4>();
-    let nl = vdupq_n_u8(b'\n');
     let mut total = 0usize;
+    let mut quad_chunks = buffer.chunks_exact(quad_lanes);
 
     // Accumulate up to 255 vector comparisons per lane before widening to avoid u8 overflow.
-    for block in quads.chunks(255) {
-        let mut acc0 = vdupq_n_u8(0);
-        let mut acc1 = vdupq_n_u8(0);
-        let mut acc2 = vdupq_n_u8(0);
-        let mut acc3 = vdupq_n_u8(0);
+    while quad_chunks.len() > 0 {
+        let mut acc0 = zeros;
+        let mut acc1 = zeros;
+        let mut acc2 = zeros;
+        let mut acc3 = zeros;
 
-        for [c0, c1, c2, c3] in block {
-            // SAFETY: Each chunk is a 16-byte array, so its pointer is valid for a 16-byte load.
-            let v0 = unsafe { vld1q_u8(c0.as_ptr()) };
-            // SAFETY: Each chunk is a 16-byte array, so its pointer is valid for a 16-byte load.
-            let v1 = unsafe { vld1q_u8(c1.as_ptr()) };
-            // SAFETY: Each chunk is a 16-byte array, so its pointer is valid for a 16-byte load.
-            let v2 = unsafe { vld1q_u8(c2.as_ptr()) };
-            // SAFETY: Each chunk is a 16-byte array, so its pointer is valid for a 16-byte load.
-            let v3 = unsafe { vld1q_u8(c3.as_ptr()) };
+        for chunk in (&mut quad_chunks).take(255) {
+            let (first_half, second_half) = chunk.split_at(lanes * 2);
+            let (c0, c1) = first_half.split_at(lanes);
+            let (c2, c3) = second_half.split_at(lanes);
 
-            acc0 = vsubq_u8(acc0, vceqq_u8(v0, nl));
-            acc1 = vsubq_u8(acc1, vceqq_u8(v1, nl));
-            acc2 = vsubq_u8(acc2, vceqq_u8(v2, nl));
-            acc3 = vsubq_u8(acc3, vceqq_u8(v3, nl));
+            acc0 += S::u8s::from_slice(simd, c0).simd_eq(nl).select(ones, zeros);
+            acc1 += S::u8s::from_slice(simd, c1).simd_eq(nl).select(ones, zeros);
+            acc2 += S::u8s::from_slice(simd, c2).simd_eq(nl).select(ones, zeros);
+            acc3 += S::u8s::from_slice(simd, c3).simd_eq(nl).select(ones, zeros);
         }
 
-        total += usize::from(vaddlvq_u8(acc0))
-            + usize::from(vaddlvq_u8(acc1))
-            + usize::from(vaddlvq_u8(acc2))
-            + usize::from(vaddlvq_u8(acc3));
+        total += sum_lanes(acc0.as_slice())
+            + sum_lanes(acc1.as_slice())
+            + sum_lanes(acc2.as_slice())
+            + sum_lanes(acc3.as_slice());
     }
 
-    if !rem_vecs.is_empty() {
-        let mut acc = vdupq_n_u8(0);
+    let mut vec_chunks = quad_chunks.remainder().chunks_exact(lanes);
+    let mut acc = zeros;
 
-        for chunk in rem_vecs {
-            // SAFETY: `chunk` is a 16-byte array, so its pointer is valid for a 16-byte load.
-            let v = unsafe { vld1q_u8(chunk.as_ptr()) };
-
-            acc = vsubq_u8(acc, vceqq_u8(v, nl));
-        }
-
-        total += usize::from(vaddlvq_u8(acc));
+    for chunk in &mut vec_chunks {
+        acc += S::u8s::from_slice(simd, chunk)
+            .simd_eq(nl)
+            .select(ones, zeros);
     }
 
-    total + rem_bytes.iter().filter(|&&byte| byte == b'\n').count()
+    total += sum_lanes(acc.as_slice());
+
+    total
+        + vec_chunks
+            .remainder()
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count()
+}
+
+#[inline(always)]
+fn sum_lanes(lanes: &[u8]) -> usize {
+    lanes.iter().map(|&count| usize::from(count)).sum()
 }
 
 fn count_chars(buffer: &[u8], state: &mut CharState) -> usize {
