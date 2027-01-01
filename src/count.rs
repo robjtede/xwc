@@ -4,7 +4,7 @@ use std::{
 };
 
 use arrayvec::ArrayVec;
-use fearless_simd::{Level, Simd, dispatch, prelude::*};
+use fearless_simd::{Level, Simd, SimdBase as _, SimdMask as _, dispatch};
 use memchr::memchr_iter;
 
 const BUFFER_SIZE: usize = 64 * 1024;
