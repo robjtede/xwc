@@ -169,6 +169,10 @@ fn count_chars(buffer: &[u8], state: &mut CharState) -> usize {
 }
 
 fn count_words(buffer: &[u8], state: &mut WordState) -> usize {
+    if state.pending_utf8.is_empty() && buffer.is_ascii() {
+        return count_words_ascii(buffer, &mut state.in_word);
+    }
+
     let mut words = 0;
     let offset = if state.pending_utf8.is_empty() {
         0
@@ -343,6 +347,81 @@ fn update_max_line_length(input: &str, state: &mut LineLengthState, max_line_len
             state.current_line_length += 1;
         }
     }
+}
+
+fn count_words_ascii(buffer: &[u8], in_word: &mut bool) -> usize {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: This branch compiles only when NEON is enabled for the target.
+        unsafe { count_words_ascii_neon(buffer, in_word) }
+    }
+
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        count_words_ascii_scalar(buffer, in_word)
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+fn count_words_ascii_neon(buffer: &[u8], in_word: &mut bool) -> usize {
+    use std::arch::aarch64::{
+        vaddlvq_u8, vbicq_u8, vceqq_u8, vcleq_u8, vdupq_n_u8, vextq_u8, vgetq_lane_u8, vld1q_u8,
+        vorrq_u8, vsubq_u8,
+    };
+
+    let (chunks, remainder) = buffer.as_chunks::<16>();
+    let mut words = 0usize;
+
+    let space = vdupq_n_u8(b' ');
+    let nine = vdupq_n_u8(0x09);
+    let four = vdupq_n_u8(4);
+
+    // Track whether the previous byte was whitespace (0xFF) or a word byte (0x00).
+    let mut prev_ws = vdupq_n_u8(if *in_word { 0x00 } else { 0xFF });
+
+    for block in chunks.chunks(255) {
+        let mut acc = vdupq_n_u8(0);
+
+        for chunk in block {
+            // SAFETY: `chunk` is a 16-byte array, so its pointer is valid for a 16-byte load.
+            let bytes = unsafe { vld1q_u8(chunk.as_ptr()) };
+
+            let is_space = vceqq_u8(bytes, space);
+            let is_ctrl_ws = vcleq_u8(vsubq_u8(bytes, nine), four);
+            let ws = vorrq_u8(is_space, is_ctrl_ws);
+
+            let shifted_ws = vextq_u8::<15>(prev_ws, ws);
+            let starts = vbicq_u8(shifted_ws, ws);
+
+            acc = vsubq_u8(acc, starts);
+            prev_ws = ws;
+        }
+
+        words += usize::from(vaddlvq_u8(acc));
+    }
+
+    *in_word = vgetq_lane_u8::<15>(prev_ws) == 0;
+
+    words + count_words_ascii_scalar(remainder, in_word)
+}
+
+fn count_words_ascii_scalar(buffer: &[u8], in_word: &mut bool) -> usize {
+    let mut words = 0usize;
+    let mut inside = *in_word;
+
+    for &byte in buffer {
+        // Match `char::is_whitespace` for ASCII bytes: space (0x20) and 0x09..=0x0D.
+        let is_ws = (byte == b' ') | (byte.wrapping_sub(0x09) <= 4);
+        let not_ws = !is_ws;
+
+        words += usize::from(not_ws & !inside);
+        inside = not_ws;
+    }
+
+    *in_word = inside;
+
+    words
 }
 
 fn count_words_in_str(input: &str, in_word: &mut bool) -> usize {
@@ -540,5 +619,25 @@ mod tests {
 
         assert_eq!(max_line_length, 1);
         assert_eq!(state.current_line_length, 3);
+    }
+
+    #[test]
+    fn counts_ascii_words_with_all_ascii_whitespace_and_large_blocks() {
+        let pattern = b"a\tb\nc\x0bd\x0ce\rf g ";
+        let input = pattern.repeat(400);
+        let mut state = WordState::default();
+
+        assert_eq!(count_words(&input, &mut state), 7 * 400);
+        assert!(!state.in_word);
+    }
+
+    #[test]
+    fn counts_ascii_words_across_simd_and_remainder_boundaries() {
+        let input = b"alpha beta gamma delta epsilon zeta";
+        let mut state = WordState::default();
+
+        assert_eq!(count_words(&input[..17], &mut state), 3);
+        assert_eq!(count_words(&input[17..], &mut state), 3);
+        assert!(state.in_word);
     }
 }
