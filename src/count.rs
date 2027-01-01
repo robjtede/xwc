@@ -68,7 +68,7 @@ pub fn count_reader(mut reader: impl Read, options: CountOptions) -> io::Result<
             .get(..read)
             .expect("Read::read cannot report more bytes than the buffer holds");
 
-        if options.lines {
+        if options.lines && !options.max_line_length {
             counts.lines += bytecount_newlines(chunk) as u64;
         }
 
@@ -81,7 +81,12 @@ pub fn count_reader(mut reader: impl Read, options: CountOptions) -> io::Result<
         }
 
         if options.max_line_length {
-            count_max_line_length(chunk, &mut line_length_state, &mut counts.max_line_length);
+            let newlines =
+                count_max_line_length(chunk, &mut line_length_state, &mut counts.max_line_length);
+
+            if options.lines {
+                counts.lines += newlines as u64;
+            }
         }
     }
 
@@ -232,14 +237,23 @@ fn count_words(buffer: &[u8], state: &mut WordState) -> usize {
     words
 }
 
-fn count_max_line_length(buffer: &[u8], state: &mut LineLengthState, max_line_length: &mut u64) {
+fn count_max_line_length(
+    buffer: &[u8],
+    state: &mut LineLengthState,
+    max_line_length: &mut u64,
+) -> usize {
+    if state.pending_utf8.is_empty() && buffer.is_ascii() {
+        return count_max_line_length_ascii(buffer, state, max_line_length);
+    }
+
+    let mut lines = 0usize;
     let offset = if state.pending_utf8.is_empty() {
         0
     } else {
         let mut pending_utf8 = mem::take(&mut state.pending_utf8);
         let offset = consume_pending_utf8(buffer, &mut pending_utf8, |segment| match segment {
             Utf8Segment::Valid(valid) => {
-                update_max_line_length(valid, state, max_line_length);
+                lines += update_max_line_length(valid, state, max_line_length);
             }
             Utf8Segment::Invalid => {
                 state.current_line_length += 1;
@@ -259,7 +273,7 @@ fn count_max_line_length(buffer: &[u8], state: &mut LineLengthState, max_line_le
 
         match str::from_utf8(remaining) {
             Ok(valid) => {
-                update_max_line_length(valid, state, max_line_length);
+                lines += update_max_line_length(valid, state, max_line_length);
                 break;
             }
             Err(error) => {
@@ -269,7 +283,7 @@ fn count_max_line_length(buffer: &[u8], state: &mut LineLengthState, max_line_le
                     .expect("valid_up_to returns an in-bounds offset");
                 let valid = str::from_utf8(valid_bytes)
                     .expect("valid_up_to must split at a UTF-8 boundary");
-                update_max_line_length(valid, state, max_line_length);
+                lines += update_max_line_length(valid, state, max_line_length);
                 offset = valid_end;
 
                 if let Some(error_len) = error.error_len() {
@@ -285,6 +299,46 @@ fn count_max_line_length(buffer: &[u8], state: &mut LineLengthState, max_line_le
             }
         }
     }
+
+    lines
+}
+
+fn count_max_line_length_ascii(
+    buffer: &[u8],
+    state: &mut LineLengthState,
+    max_line_length: &mut u64,
+) -> usize {
+    let mut iter = memchr_iter(b'\n', buffer);
+
+    let Some(first_nl) = iter.next() else {
+        state.current_line_length += buffer.len() as u64;
+        return 0;
+    };
+
+    let mut lines = 1usize;
+    let first_len = state.current_line_length + first_nl as u64;
+
+    if first_len > *max_line_length {
+        *max_line_length = first_len;
+    }
+
+    let mut last = first_nl + 1;
+
+    for nl in iter {
+        lines += 1;
+
+        let line_len = (nl - last) as u64;
+
+        if line_len > *max_line_length {
+            *max_line_length = line_len;
+        }
+
+        last = nl + 1;
+    }
+
+    state.current_line_length = (buffer.len() - last) as u64;
+
+    lines
 }
 
 fn consume_pending_utf8(
@@ -334,15 +388,59 @@ fn consume_pending_utf8(
     }
 }
 
-fn update_max_line_length(input: &str, state: &mut LineLengthState, max_line_length: &mut u64) {
-    for ch in input.chars() {
-        if ch == '\n' {
-            *max_line_length = (*max_line_length).max(state.current_line_length);
-            state.current_line_length = 0;
-        } else {
-            state.current_line_length += 1;
+fn update_max_line_length(
+    input: &str,
+    state: &mut LineLengthState,
+    max_line_length: &mut u64,
+) -> usize {
+    let mut iter = memchr_iter(b'\n', input.as_bytes());
+
+    let Some(first_nl) = iter.next() else {
+        state.current_line_length += input.chars().count() as u64;
+        return 0;
+    };
+
+    let mut lines = 1usize;
+
+    // A UTF-8 line cannot have more characters than bytes, so skip counting short lines.
+    if state.current_line_length + first_nl as u64 > *max_line_length {
+        let first_slice = input
+            .get(..first_nl)
+            .expect("memchr returns an ASCII newline index on a UTF-8 boundary");
+        let first_len = state.current_line_length + first_slice.chars().count() as u64;
+
+        if first_len > *max_line_length {
+            *max_line_length = first_len;
         }
     }
+
+    let mut last = first_nl + 1;
+
+    for nl in iter {
+        lines += 1;
+
+        let byte_len = (nl - last) as u64;
+
+        if byte_len > *max_line_length {
+            let line_slice = input
+                .get(last..nl)
+                .expect("memchr returns ASCII newline indices on UTF-8 boundaries");
+            let char_len = line_slice.chars().count() as u64;
+
+            if char_len > *max_line_length {
+                *max_line_length = char_len;
+            }
+        }
+
+        last = nl + 1;
+    }
+
+    let tail = input
+        .get(last..)
+        .expect("last follows an ASCII newline on a UTF-8 boundary");
+    state.current_line_length = tail.chars().count() as u64;
+
+    lines
 }
 
 fn count_words_in_str(input: &str, in_word: &mut bool) -> usize {
@@ -540,5 +638,47 @@ mod tests {
 
         assert_eq!(max_line_length, 1);
         assert_eq!(state.current_line_length, 3);
+    }
+
+    #[test]
+    fn counts_lines_and_max_line_length_together_for_ascii_and_utf8() {
+        let input = "short\nlonger ascii line\n東京 京都\nno trailing newline".as_bytes();
+
+        assert_eq!(
+            count_reader(
+                input,
+                CountOptions {
+                    lines: true,
+                    words: false,
+                    chars: false,
+                    max_line_length: true
+                }
+            )
+            .unwrap(),
+            Counts {
+                lines: 3,
+                words: 0,
+                chars: 0,
+                bytes: input.len() as u64,
+                max_line_length: 19
+            }
+        );
+    }
+
+    #[test]
+    fn counts_ascii_line_without_newlines_across_chunks() {
+        let mut state = LineLengthState::default();
+        let mut max_line_length = 0;
+
+        assert_eq!(
+            count_max_line_length(b"abcdef", &mut state, &mut max_line_length),
+            0
+        );
+        assert_eq!(
+            count_max_line_length(b"ghij", &mut state, &mut max_line_length),
+            0
+        );
+        assert_eq!(max_line_length, 0);
+        assert_eq!(state.current_line_length, 10);
     }
 }
