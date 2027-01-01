@@ -41,7 +41,7 @@ jobs:
           arguments: .#release
 
       - name: release-plz
-        uses: release-plz/action@v0.5.148
+        uses: release-plz/action@v0.5.149
         id: release-plz
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
