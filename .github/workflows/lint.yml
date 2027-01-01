@@ -74,7 +74,7 @@ jobs:
           components: clippy,rustfmt
 
       - name: Install Nix
-        uses: nixbuild/nix-quick-install-action@v35
+        uses: nixbuild/nix-quick-install-action@v36
 
       - name: Enter Nix devshell
         id: devshell
