@@ -393,52 +393,17 @@ fn update_max_line_length(
     state: &mut LineLengthState,
     max_line_length: &mut u64,
 ) -> usize {
-    let mut iter = memchr_iter(b'\n', input.as_bytes());
+    let mut lines = 0usize;
 
-    let Some(first_nl) = iter.next() else {
-        state.current_line_length += input.chars().count() as u64;
-        return 0;
-    };
-
-    let mut lines = 1usize;
-
-    // A UTF-8 line cannot have more characters than bytes, so skip counting short lines.
-    if state.current_line_length + first_nl as u64 > *max_line_length {
-        let first_slice = input
-            .get(..first_nl)
-            .expect("memchr returns an ASCII newline index on a UTF-8 boundary");
-        let first_len = state.current_line_length + first_slice.chars().count() as u64;
-
-        if first_len > *max_line_length {
-            *max_line_length = first_len;
+    for ch in input.chars() {
+        if ch == '\n' {
+            lines += 1;
+            *max_line_length = (*max_line_length).max(state.current_line_length);
+            state.current_line_length = 0;
+        } else {
+            state.current_line_length += 1;
         }
     }
-
-    let mut last = first_nl + 1;
-
-    for nl in iter {
-        lines += 1;
-
-        let byte_len = (nl - last) as u64;
-
-        if byte_len > *max_line_length {
-            let line_slice = input
-                .get(last..nl)
-                .expect("memchr returns ASCII newline indices on UTF-8 boundaries");
-            let char_len = line_slice.chars().count() as u64;
-
-            if char_len > *max_line_length {
-                *max_line_length = char_len;
-            }
-        }
-
-        last = nl + 1;
-    }
-
-    let tail = input
-        .get(last..)
-        .expect("last follows an ASCII newline on a UTF-8 boundary");
-    state.current_line_length = tail.chars().count() as u64;
 
     lines
 }
