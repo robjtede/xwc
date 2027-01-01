@@ -11,7 +11,7 @@ use glob::glob;
 use rayon::prelude::*;
 use xwc::{
     Config, CountOptions, Counts, OutputRow, SortBy, SortOrder, column_widths, count_reader,
-    render_rows, worker_count,
+    render_rows, single_file_worker_count, worker_count,
 };
 
 const BUFFER_SIZE: usize = 64 * 1024;
@@ -347,7 +347,7 @@ fn count_paths<'a>(
             .iter()
             .map(|path| FileCount {
                 path,
-                result: count_path_profiled(path, options, self_profile),
+                result: count_path_profiled(path, options, jobs, self_profile),
             })
             .collect();
     };
@@ -361,7 +361,7 @@ fn count_paths<'a>(
                 .par_iter()
                 .map(|path| FileCount {
                     path,
-                    result: count_path_profiled(path, options, self_profile),
+                    result: count_path_profiled(path, options, Some(1), self_profile),
                 })
                 .collect()
         })
@@ -370,10 +370,11 @@ fn count_paths<'a>(
 fn count_path_profiled(
     path: &str,
     options: CountOptions,
+    jobs: Option<usize>,
     self_profile: bool,
 ) -> io::Result<ProfiledCounts> {
     let started = Instant::now();
-    let counts = count_path(path, options)?;
+    let counts = count_path_with_jobs(path, options, jobs)?;
 
     Ok(ProfiledCounts {
         counts,
@@ -381,7 +382,16 @@ fn count_path_profiled(
     })
 }
 
+#[cfg(test)]
 fn count_path(path: &str, options: CountOptions) -> io::Result<Counts> {
+    count_path_with_jobs(path, options, None)
+}
+
+fn count_path_with_jobs(
+    path: &str,
+    options: CountOptions,
+    jobs: Option<usize>,
+) -> io::Result<Counts> {
     if path == "-" {
         let stdin = io::stdin();
         return count_reader(stdin.lock(), options);
@@ -399,7 +409,88 @@ fn count_path(path: &str, options: CountOptions) -> io::Result<Counts> {
     }
 
     let file = File::open(path)?;
+
+    #[cfg(unix)]
+    if options.lines && !options.words && !options.chars && !options.max_line_length {
+        let metadata = file.metadata()?;
+
+        if metadata.is_file()
+            && let Some(workers) = single_file_worker_count(metadata.len(), jobs)
+        {
+            return count_file_lines_parallel(&file, metadata.len(), workers);
+        }
+    }
+
+    #[cfg(not(unix))]
+    let _ = jobs;
+
     count_reader(BufReader::with_capacity(BUFFER_SIZE, file), options)
+}
+
+#[cfg(unix)]
+fn count_file_lines_parallel(file: &File, len: u64, workers: usize) -> io::Result<Counts> {
+    use std::{os::unix::fs::FileExt, thread};
+
+    let chunk_size = len.div_ceil(workers as u64);
+
+    let lines = thread::scope(|scope| -> io::Result<u64> {
+        let mut handles = Vec::with_capacity(workers);
+
+        for worker in 0..workers {
+            let start = worker as u64 * chunk_size;
+
+            if start >= len {
+                break;
+            }
+
+            let end = (start + chunk_size).min(len);
+
+            handles.push(scope.spawn(move || -> io::Result<u64> {
+                let mut buffer = [0u8; BUFFER_SIZE];
+                let mut offset = start;
+                let mut total = 0u64;
+
+                while offset < end {
+                    let remaining = (end - offset) as usize;
+                    let to_read = remaining.min(buffer.len());
+                    let slice = buffer
+                        .get_mut(..to_read)
+                        .expect("to_read is bounded by buffer.len()");
+                    let read = file.read_at(slice, offset)?;
+
+                    if read == 0 {
+                        break;
+                    }
+
+                    let chunk = buffer
+                        .get(..read)
+                        .expect("read_at cannot report more bytes than requested");
+                    total += memchr::memchr_iter(b'\n', chunk).count() as u64;
+                    offset += read as u64;
+                }
+
+                Ok(total)
+            }));
+        }
+
+        let mut total = 0u64;
+
+        for handle in handles {
+            let Ok(worker_result) = handle.join() else {
+                return Err(io::Error::other("parallel line counting worker panicked"));
+            };
+
+            total += worker_result?;
+        }
+
+        Ok(total)
+    })?;
+
+    Ok(Counts {
+        lines,
+        bytes: len,
+        ..Counts::default()
+    })
 }
 
 fn print_rows(config: &Config, rows: Vec<OutputRow<'_>>) {
@@ -910,5 +1001,35 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parallel_single_file_line_count_matches_serial_reader() {
+        let file = NamedTempFile::new().unwrap();
+        let line = b"alpha beta gamma delta\n";
+        let repeats = 200_000usize;
+        let mut content = Vec::with_capacity(line.len() * repeats);
+
+        for _ in 0..repeats {
+            content.extend_from_slice(line);
+        }
+
+        fs::write(file.path(), &content).unwrap();
+
+        let opened = File::open(file.path()).unwrap();
+        let parallel = count_file_lines_parallel(&opened, content.len() as u64, 4).unwrap();
+        let serial = count_reader(
+            content.as_slice(),
+            CountOptions {
+                lines: true,
+                words: false,
+                chars: false,
+                max_line_length: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(parallel, serial);
     }
 }
