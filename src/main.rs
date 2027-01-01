@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File},
-    io::{self, BufReader},
+    io::{self, BufReader, BufWriter, Write},
     num::NonZeroUsize,
     process::ExitCode,
     time::{Duration, Instant},
@@ -405,26 +405,42 @@ fn count_path(path: &str, options: CountOptions) -> io::Result<Counts> {
 fn print_rows(config: &Config, rows: Vec<OutputRow<'_>>) {
     let rendered_rows = render_rows(config, rows);
     let widths = column_widths(&rendered_rows);
+    let stdout = io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
 
-    for row in rendered_rows {
-        print_row(&row, &widths);
+    if let Err(error) = write_rows(&mut writer, &rendered_rows, &widths)
+        && error.kind() != io::ErrorKind::BrokenPipe
+    {
+        eprintln!("xwc: {error}");
     }
 }
 
-fn print_row(row: &[String], widths: &[usize]) {
+fn write_rows(
+    writer: &mut impl Write,
+    rendered_rows: &[Vec<String>],
+    widths: &[usize],
+) -> io::Result<()> {
+    for row in rendered_rows {
+        write_row(writer, row, widths)?;
+    }
+
+    writer.flush()
+}
+
+fn write_row(writer: &mut impl Write, row: &[String], widths: &[usize]) -> io::Result<()> {
     for (index, (field, width)) in row.iter().zip(widths).enumerate() {
         if index > 0 {
-            print!("  ");
+            writer.write_all(b"  ")?;
         }
 
         if index + 1 == row.len() {
-            print!("{field}");
+            writer.write_all(field.as_bytes())?;
         } else {
-            print!("{field:<width$}");
+            write!(writer, "{field:<width$}")?;
         }
     }
 
-    println!();
+    writer.write_all(b"\n")
 }
 
 #[cfg(test)]
